@@ -112,7 +112,17 @@ func startRecording() {
     let input = audio.inputNode
     let format = input.outputFormat(forBus: 0)
     guard let converter = AVAudioConverter(from: format, to: target) else { log("cohere-dictate: no microphone"); return }
+    var live = false
     input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
+        if !live {
+            // The microphone takes ~0.25 s to start after the key press; only now is it really listening, so say so.
+            live = true
+            DispatchQueue.main.async {
+                guard recordingWith != 0 else { return }
+                showIcon(recording: true)
+                NSSound(named: "Tink")?.play()
+            }
+        }
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / format.sampleRate) + 1
         guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
         var given = false
@@ -126,7 +136,6 @@ func startRecording() {
         samplesLock.withLock { samples.append(contentsOf: chunk) }
     }
     do { try audio.start() } catch { log("cohere-dictate: can't start the microphone: \(error)"); input.removeTap(onBus: 0); return }
-    showIcon(recording: true)
     // Keep the GPU's clocks up while the person speaks, so the transcription on release is fast (README, "Latency after idle").
     let timer = DispatchSource.makeTimerSource(queue: work)
     timer.schedule(deadline: .now(), repeating: .milliseconds(200))
