@@ -87,12 +87,30 @@ The log line per dictation says which context was used (`pi: ClearStack` or the 
 
 ## Todo
 
-- [ ] pi extension `tools/pi/dictation-context.ts` + symlink; verify snapshots in two panes
-- [ ] CohereDictate: detection + context at key press (herdr → snapshot, else Accessibility)
-- [ ] Prompt prefix builder + warm-up request; `cached_tokens` in the log
-- [ ] Tests 1–4 above
-- [ ] README; commit, push to fork
+- [x] pi extension `tools/pi/dictation-context.ts` + symlink; snapshot verified in the xplain.me pane (other panes: after `/reload`)
+- [x] CohereDictate: detection + context at key press (herdr → snapshot, else Accessibility)
+- [x] Prompt prefix builder + warm-up request; `cached_tokens` in the log
+- [x] Tests 2–4 by spoken self-test (`say` + synthetic hotkey); test 1 in one pane
+- [x] README; commit, push to fork
 
 ## Review
 
-(to be filled in after implementation)
+What was built (branch `pi-context`):
+- `tools/pi/dictation-context.ts` (+ tests): snapshot per herdr pane. Code review caught that file paths built in
+  codemode code were missed by a `path:"…"` regex; it now reads pi's own record of nested calls (`nestedCalls`) —
+  on a real session it lists exactly the 10 files pi last read.
+- `main.swift`: prompt built at key press in parallel with recording (herdr → pi snapshot, else Accessibility),
+  warm-up request, prompt taken at release through the same serial queue (no cross-dictation mix-ups), herdr bounded
+  to 300 ms (a stuck herdr can no longer freeze dictation — found in code review). Logs the context chosen and clips
+  with no speech (they used to vanish silently).
+- Found in testing: after idle, Splash's first answer takes ~9 s (35B model paged out; 4.6 GB swap in use), so the
+  5 s timeout gave raw text. Added a fallback to Qwen's Token Plan, chosen by the warm-up: Splash answered it → Splash
+  first; otherwise Qwen first. The Token Plan quota is exhausted until 2026-12-22 16:00 UTC, so Qwen is verified only
+  up to its quota error.
+
+Measured (spoken self-test, `say` into the mic, pi pane xplain.me): context in 12–22 ms; Splash warm → **234 ms,
+1120 of 1155 prompt tokens cached**, "keep worm" → "keep warm"; Splash down → Qwen (quota error, 1.3 s) → Splash →
+raw transcript pasted.
+
+Open: verify Qwen after the quota resets; `/reload` the other pi panes; Chromium/Electron fields may give empty
+context on their first dictation (context is now read at key press, before their accessibility tree is built).
