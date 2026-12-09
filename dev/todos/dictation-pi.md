@@ -27,7 +27,7 @@ Out of scope: the plain hotkey (⌃⌥Space stays raw and instant), Claude panes
 |---|---|---|
 | Project | folder name + first 1,500 chars of the README (`README.md`, any case; empty if none) | per project |
 | Recent conversation | last 10 user/assistant text messages of the current branch, 400 chars each; no tool calls or output | per pi turn |
-| Files | up to 30 most recent distinct `path` arguments of pi's tool calls, relative to the project | per pi turn |
+| Files | up to 10 most recent distinct `path` arguments of pi's tool calls, relative to the project | per pi turn |
 
 ## Components
 
