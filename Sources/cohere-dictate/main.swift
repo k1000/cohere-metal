@@ -138,20 +138,23 @@ func stopRecording(useLLM: Bool) {
     showIcon(recording: false)
     let clip = samplesLock.withLock { samples }
     guard clip.count > 16000 / 4 else { return }  // under a quarter second: an accidental tap
-    work.async {
-        let t0 = Date()
-        guard let text = try? engine.transcribe(clip, mode: mode, language: language).text, !text.isEmpty else { return }
-        log(String(format: "%.1f s of audio in %.0f ms: %@", Double(clip.count) / 16000, Date().timeIntervalSince(t0) * 1000, text))
-        // The prompt was built at key press; this waits only if that is still running.
-        guard useLLM, let prompt = contextQueue.sync(execute: { pendingPrompt }) else {
-            DispatchQueue.main.async { paste(text) }
-            return
-        }
-        DispatchQueue.main.async { if recordingWith == 0 { showIcon(recording: false, correcting: true) } }
-        correct(text, prompt: prompt) { fixed in
-            DispatchQueue.main.async {
-                if recordingWith == 0 { showIcon(recording: false) }
-                paste(fixed)
+    contextQueue.async {
+        // Queued after this dictation's own press (which builds the prompt) and before any later one, so it gets its own prompt.
+        let prompt = useLLM ? pendingPrompt : nil
+        work.async {
+            let t0 = Date()
+            guard let text = try? engine.transcribe(clip, mode: mode, language: language).text, !text.isEmpty else { return }
+            log(String(format: "%.1f s of audio in %.0f ms: %@", Double(clip.count) / 16000, Date().timeIntervalSince(t0) * 1000, text))
+            guard let prompt else {
+                DispatchQueue.main.async { paste(text) }
+                return
+            }
+            DispatchQueue.main.async { if recordingWith == 0 { showIcon(recording: false, correcting: true) } }
+            correct(text, prompt: prompt) { fixed in
+                DispatchQueue.main.async {
+                    if recordingWith == 0 { showIcon(recording: false) }
+                    paste(fixed)
+                }
             }
         }
     }
@@ -159,7 +162,6 @@ func stopRecording(useLLM: Bool) {
 
 /// Where the text is going: the app, its window (a browser's page title) and the text around the cursor.
 struct Context { var app = "", window = "", before = "", after = "" }
-
 
 /// Chromium and Electron apps build their accessibility tree only once a client asks, so ask when recording starts.
 func enableAccessibilityTree() {
@@ -243,10 +245,14 @@ func focusedPiSnapshot() -> PiSnapshot? {
     let output = Pipe()
     herdr.standardOutput = output
     herdr.standardError = FileHandle.nullDevice
+    let exited = DispatchSemaphore(value: 0)
+    herdr.terminationHandler = { _ in exited.signal() }
     guard (try? herdr.run()) != nil else { return nil }
-    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) { if herdr.isRunning { herdr.terminate() } }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    herdr.waitUntilExit()
+    guard exited.wait(timeout: .now() + .milliseconds(300)) == .success else {
+        kill(herdr.processIdentifier, SIGKILL)  // stuck: go without pi context rather than block dictation
+        return nil
+    }
+    let data = output.fileHandleForReading.readDataToEndOfFile()  // herdr's few KB fit the pipe, so it exited with them in it
     guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let agents = (json["result"] as? [String: Any])?["agents"] as? [[String: Any]],
           let focused = agents.first(where: { $0["focused"] as? Bool == true }),
