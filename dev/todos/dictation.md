@@ -29,8 +29,8 @@
 - [x] `Sources/cohere-dictate/main.swift`: hotkey, mic capture + resample, keepWarm timer, transcribe, paste
 - [x] `tools/make-dictate-app.sh`: build release, assemble `.app`, codesign ad-hoc, copy to `~/Applications`
 - [x] Build + smoke test (model loads from the .app, hotkey registers)
-- [ ] USER: grant Mic + Accessibility, test in TextEdit / browser / terminal
-- [ ] USER: check key-release → text latency (logged to stderr per clip)
+- [x] USER: grant Mic + Accessibility, test (works, 2026-12-09)
+- [x] Latency: 4.4 s of audio in 40 ms, 2.6 s in 28 ms (first real use)
 - [x] Short README section
 
 ## Review
@@ -42,7 +42,7 @@
 - `tools/make-dictate-app.sh`: builds, assembles `~/Applications/CohereDictate.app` (kernels bundle in
   Contents/Resources, where `Bundle.module` looks; exFAT `._*` files excluded), ad-hoc codesign. Signature verifies.
 - Verified: release build is clean; app starts, loads the model, registers ⌃⌥Space.
-- Not verified yet: real speech → paste (needs the user at the mic and the permission prompts).
+- Verified end to end by the user: speech → pasted text; 28–40 ms from release to text.
 - Caveats: model lives on T5, so the app can't start without it mounted; ad-hoc signing means Accessibility may
   need re-granting after a rebuild; the mic starts on key press, so the first ~50 ms might be clipped.
 
