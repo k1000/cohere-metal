@@ -22,11 +22,11 @@ test("recentMessages keeps user/assistant text, drops tools and thinking, trims,
   assert.deepEqual(recentMessages(many).map((m) => m.text), ["m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11"]);
 });
 
-test("recentFiles takes path args and codemode path:, project files only, newest first, distinct, max 10", () => {
+test("recentFiles takes path args and nestedCalls, project files only, newest first, distinct, max 10", () => {
   const cwd = "/p/proj";
   const branch = [
     call({ path: "/p/proj/a.swift" }),
-    call({ code: 'await tools.read({path:"/p/proj/b.ts"}); tools.read({path: "src/c.ts"})' }),
+    { type: "message", message: { role: "toolResult", content: [], nestedCalls: { calls: [{ name: "read", arguments: { path: "/p/proj/b.ts" } }, { name: "read", arguments: { path: "src/c.ts" } }], complete: true } } },
     call({ path: "/Users/k/.pi/agent/skills/cr/SKILL.md" }),
     call({ path: "/p/proj/a.swift" }),
     msg("user", "path:\"/p/proj/not-a-tool.ts\""),

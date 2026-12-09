@@ -25,19 +25,17 @@ export function recentMessages(branch: any[]): Message[] {
   return messages.slice(-10);
 }
 
-/** Up to 10 project files pi's tool calls named, newest first: `path` arguments, and `path:"…"` in codemode code. */
+/** Up to 10 project files pi's tool calls named, newest first: `path` arguments of tool calls, and of the calls codemode made (`nestedCalls` on tool results). */
 export function recentFiles(branch: any[], cwd: string): string[] {
   const named: string[] = [];
   for (const entry of branch) {
-    if (entry.type !== "message" || entry.message.role !== "assistant" || !Array.isArray(entry.message.content)) continue;
-    for (const block of entry.message.content) {
-      if (block.type !== "toolCall") continue;
-      const args = block.arguments ?? {};
-      if (typeof args.path === "string") named.push(args.path);
-      if (typeof args.code === "string") {
-        for (const match of args.code.matchAll(/path\s*:\s*["'`]([^"'`]+)["'`]/g)) named.push(match[1]);
-      }
-    }
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (message.role === "assistant" && Array.isArray(message.content))
+      for (const block of message.content)
+        if (block.type === "toolCall" && typeof block.arguments?.path === "string") named.push(block.arguments.path);
+    for (const call of message.nestedCalls?.calls ?? [])
+      if (typeof call.arguments?.path === "string") named.push(call.arguments.path);
   }
   const files: string[] = [];
   for (const name of named.reverse()) {
