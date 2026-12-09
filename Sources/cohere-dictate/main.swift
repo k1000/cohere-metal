@@ -1,6 +1,7 @@
 // cohere-dictate: hold the hotkey (⌃⌥Space by default), speak, release; the transcript is pasted into the focused text field.
 // Runs as a menu-bar app (a microphone, red while recording). Needs Microphone and Accessibility permission (for pasting).
-// The second hotkey (⌃⌥⇧Space) first has a local LLM fix misheard words, using the text around the cursor.
+// The second hotkey (⌃⌥⇧Space) first has an LLM (local Splash, or Qwen's cloud fallback) fix misheard words, using
+// the text around the cursor or, in a herdr pane running pi, the project's context.
 // Usage: cohere-dictate [--language <code>|auto] [--verbatim] [-hotkey cmd+shift+d]
 // Settings (then restart the app): defaults write local.cohere-dictate <name> <value>, with names hotkey, llmHotkey,
 // llmURL (an OpenAI-style chat completions URL, default Splash's on localhost:8000) and llmModel, and the fallback
@@ -145,9 +146,12 @@ func stopRecording(useLLM: Bool) {
     contextQueue.async {
         // Queued after this dictation's own press (which builds the prompt) and before any later one, so it gets its own prompt.
         let prompt = useLLM ? pendingPrompt : nil
+        let press = pressCount
         work.async {
             let t0 = Date()
-            guard let text = try? engine.transcribe(clip, mode: mode, language: language).text, !text.isEmpty else {
+            let text: String
+            do { text = try engine.transcribe(clip, mode: mode, language: language).text } catch { return log("cohere-dictate: transcription failed: \(error)") }
+            guard !text.isEmpty else {
                 // Silence: nothing said, or the microphone isn't allowed (macOS then records silence).
                 return log(String(format: "%.1f s of audio, no speech heard (check the Microphone permission if you spoke)", Double(clip.count) / 16000))
             }
@@ -158,7 +162,7 @@ func stopRecording(useLLM: Bool) {
             }
             DispatchQueue.main.async { if recordingWith == 0 { showIcon(recording: false, correcting: true) } }
             // Splash answered the warm-up: its model is loaded and fast. Otherwise it's cold, busy or down: ask the fallback first.
-            let warm = warmLock.withLock { splashWarm }
+            let warm = warmLock.withLock { warmPress == press }
             let endpoints = (warm ? [splash, fallback] : [fallback, splash]).compactMap { $0 }
             correct(text, prompt: prompt, using: endpoints) { fixed in
                 DispatchQueue.main.async {
@@ -280,8 +284,8 @@ struct Endpoint { let name: String; let url: URL; let model: String; let key: St
 
 let splash = Endpoint(name: "Splash", url: llmURL, model: llmModel, key: nil, noThinking: ["reasoning_effort": "none"])
 
-/// Qwen's Token Plan, with the key pi keeps in the Keychain. Read on first use (Swift initializes globals lazily);
-/// nil when turned off or there's no key.
+/// Qwen's Token Plan, with the key pi keeps in the Keychain. Read once at startup (globals in main.swift are
+/// initialized in order); nil when turned off or there's no key.
 let fallback: Endpoint? = {
     guard !fallbackURLSpec.isEmpty, let url = URL(string: fallbackURLSpec) else { return nil }
     let security = Process()
@@ -298,8 +302,9 @@ let fallback: Endpoint? = {
     return Endpoint(name: "Qwen", url: url, model: fallbackModel, key: key, noThinking: ["enable_thinking": false])
 }()
 
+var pressCount = 0  // LLM hotkey presses so far; only touched on contextQueue
 let warmLock = NSLock()
-var splashWarm = false  // whether Splash answered this dictation's warm-up, i.e. its model is loaded and fast
+var warmPress = 0  // the press whose warm-up Splash answered, i.e. Splash was loaded and fast for that dictation
 
 /// Sends the prompt, with the dictated text appended when there is one, to an LLM.
 func ask(_ endpoint: Endpoint, _ prompt: Prompt, dictated: String?, maxTokens: Int,
@@ -319,11 +324,12 @@ func ask(_ endpoint: Endpoint, _ prompt: Prompt, dictated: String?, maxTokens: I
 
 /// Has Splash process the prompt while the person is still speaking, so it is cached when the real request comes;
 /// its answer also tells whether Splash is ready.
-func warmUp(_ prompt: Prompt) {
-    warmLock.withLock { splashWarm = false }
+func warmUp(_ prompt: Prompt, press: Int) {
     ask(splash, prompt, dictated: nil, maxTokens: 1) { data, error, ms in
         if let error { return log(String(format: "Splash warm-up failed after %.0f ms: %@", ms, error.localizedDescription)) }
-        if data != nil { warmLock.withLock { splashWarm = true } }
+        // Only a real answer counts: an error reply (e.g. still loading the model) means not ready.
+        guard let data, (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["choices"] != nil else { return }
+        warmLock.withLock { warmPress = press }
     }
 }
 
@@ -399,7 +405,8 @@ InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
                 let prompt = buildPrompt()
                 log(String(format: "context for the LLM: %@ (%.0f ms)", prompt.label, Date().timeIntervalSince(t0) * 1000))
                 pendingPrompt = prompt
-                warmUp(prompt)
+                pressCount += 1
+                warmUp(prompt, press: pressCount)
             }
         }
     }

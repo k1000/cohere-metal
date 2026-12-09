@@ -63,14 +63,14 @@ open ~/Applications/CohereDictate.app
 
 The first time, allow the Microphone and, in System Settings → Privacy & Security → Accessibility, CohereDictate (it pastes with ⌘V and puts your clipboard back afterwards). Add it to Login Items to start it at login. The app is signed ad hoc, so macOS treats every rebuild as a new app: if it records but doesn't paste (the text is left on the clipboard and the log says so), run `tccutil reset Accessibility local.cohere-dictate`, reopen the app and allow it again. To use another key, set it and restart the app: `defaults write local.cohere-dictate hotkey "cmd+shift+d"` (modifiers ctrl, opt, shift, cmd; keys a-z, 0-9, f1-f12, space, return, tab, esc). To dictate in another language, run the binary inside the app with `--language de` (or `auto`); `--verbatim` keeps fillers.
 
-### Fixing misheard words with a local LLM
+### Fixing misheard words with an LLM
 
-Hold **⌃⌥⇧Space** (setting `llmHotkey`) instead, and a local LLM fixes misheard names, terms and identifiers before the text is pasted, using where the text is going:
+Hold **⌃⌥⇧Space** (setting `llmHotkey`) instead, and an LLM fixes misheard names, terms and identifiers before the text is pasted, using where the text is going:
 
 - **In any app**, the focused field's text around the cursor and the window title, read through Accessibility (never from password fields).
 - **In a [herdr](https://herdr.dev) pane running the pi coding agent**, the project's README opening, the recent conversation and the files pi touched. Install the pi extension that keeps this ready: `ln -s "$PWD/tools/pi/dictation-context.ts" ~/.pi/agent/extensions/`, then `/reload` in pi.
 
-All of it is gathered when you press the key, while you speak, and sent to the LLM straight away so it has processed it before you let go: with a warm Splash a correction takes about 0.25 s, nearly all of the prompt cached. The LLM is Splash on `localhost:8000` (settings `llmURL`, `llmModel`; any OpenAI-style server). When Splash hasn't answered by the time you let go (its model gets paged out after idle and takes seconds to come back), Qwen's Token Plan is asked first instead (settings `fallbackURL`, `""` to turn it off, and `fallbackModel`; the key is read from the Keychain item pi uses). This sends the context to Alibaba Cloud. If no LLM answers within 5 s, the transcript is pasted as it is.
+All of it is gathered when you press the key, while you speak, and sent to the LLM straight away so it has processed it before you let go: with a warm Splash a correction takes about 0.25 s, nearly all of the prompt cached. The LLM is Splash on `localhost:8000` (settings `llmURL`, `llmModel`; any OpenAI-style server). When Splash hasn't answered by the time you let go (its model gets paged out after idle and takes seconds to come back), Qwen's Token Plan is asked first instead (settings `fallbackURL`, `""` to turn it off, and `fallbackModel`; the key is read from the Keychain item pi uses). This sends the context to Alibaba Cloud. Each LLM gets 5 s; if none answers, the transcript is pasted as it is.
 
 ## Use it from Swift
 
