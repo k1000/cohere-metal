@@ -138,14 +138,17 @@ func stopRecording(useLLM: Bool) {
     showIcon(recording: false)
     let clip = samplesLock.withLock { samples }
     guard clip.count > 16000 / 4 else { return }  // under a quarter second: an accidental tap
-    let context = useLLM ? readContext() : nil
     work.async {
         let t0 = Date()
         guard let text = try? engine.transcribe(clip, mode: mode, language: language).text, !text.isEmpty else { return }
         log(String(format: "%.1f s of audio in %.0f ms: %@", Double(clip.count) / 16000, Date().timeIntervalSince(t0) * 1000, text))
-        guard let context else { DispatchQueue.main.async { paste(text) }; return }
+        // The prompt was built at key press; this waits only if that is still running.
+        guard useLLM, let prompt = contextQueue.sync(execute: { pendingPrompt }) else {
+            DispatchQueue.main.async { paste(text) }
+            return
+        }
         DispatchQueue.main.async { if recordingWith == 0 { showIcon(recording: false, correcting: true) } }
-        correct(text, context: context) { fixed in
+        correct(text, prompt: prompt) { fixed in
             DispatchQueue.main.async {
                 if recordingWith == 0 { showIcon(recording: false) }
                 paste(fixed)
@@ -156,6 +159,7 @@ func stopRecording(useLLM: Bool) {
 
 /// Where the text is going: the app, its window (a browser's page title) and the text around the cursor.
 struct Context { var app = "", window = "", before = "", after = "" }
+
 
 /// Chromium and Electron apps build their accessibility tree only once a client asks, so ask when recording starts.
 func enableAccessibilityTree() {
@@ -191,31 +195,94 @@ func readContext() -> Context {
     return context
 }
 
-/// Asks the local LLM to fix misheard words from the context. Falls back to the transcript as it is when the LLM is
-/// down, slower than 5 s, or answers with something that isn't a correction (empty, or half or twice as long).
-func correct(_ text: String, context: Context, done: @escaping (String) -> Void) {
-    let system = """
-    You correct speech-recognition errors. The user dictated text that will be inserted at the cursor in \(context.app). \
-    Using the window title and the text around the cursor, fix only words that were clearly misheard (names, technical \
-    terms, code identifiers), and match the casing and style of the surrounding text. Do not rephrase, answer, explain \
-    or add anything. Output only the corrected dictated text.
-    """
-    let user = """
-    Window: \(context.window)
-    Text before the cursor: \(context.before)
-    Text after the cursor: \(context.after)
-    Dictated: \(text)
-    """
-    let body: [String: Any] = ["model": llmModel, "temperature": 0, "max_tokens": text.utf8.count + 64,
+/// Everything sent to the LLM except the dictated text, most stable first so the LLM's prompt cache covers it.
+struct Prompt { var system: String; var prefix: String; var label: String }
+
+let contextQueue = DispatchQueue(label: "context")  // builds the prompt at key press; owns pendingPrompt
+var pendingPrompt: Prompt?
+
+/// The prompt for wherever the text is going: the focused pi pane's snapshot, or else the focused field's text.
+func buildPrompt() -> Prompt {
+    if let pi = focusedPiSnapshot() {
+        let recent = pi.recent.map { "\($0.role): \($0.text)" }.joined(separator: "\n")
+        return Prompt(system: """
+            You correct speech-recognition errors. The user dictated a prompt for the pi coding agent, which works on \
+            the project below. Using the project description, the recent conversation and the files, fix only words \
+            that were clearly misheard (names, technical terms, code identifiers, file names). Do not rephrase, answer, \
+            explain or add anything. Output only the corrected dictated text.
+            """,
+            prefix: "Project: \(pi.project)\n\(pi.readme)\n\nRecent conversation:\n\(recent)\n\nFiles: \(pi.files.joined(separator: ", "))\n\n",
+            label: "pi: \(pi.project)")
+    }
+    let context = readContext()
+    return Prompt(system: """
+        You correct speech-recognition errors. The user dictated text that will be inserted at the cursor in \(context.app). \
+        Using the window title and the text around the cursor, fix only words that were clearly misheard (names, technical \
+        terms, code identifiers), and match the casing and style of the surrounding text. Do not rephrase, answer, explain \
+        or add anything. Output only the corrected dictated text.
+        """,
+        prefix: "Window: \(context.window)\nText before the cursor: \(context.before)\nText after the cursor: \(context.after)\n",
+        label: context.app)
+}
+
+/// What the pi extension (tools/pi/dictation-context.ts) writes for its herdr pane.
+struct PiSnapshot: Decodable {
+    struct Message: Decodable { let role: String; let text: String }
+    let pid: Int32, cwd: String, project: String, readme: String, recent: [Message], files: [String]
+}
+
+let terminals: Set<String> = ["dev.warp.Warp-Stable", "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty"]
+
+/// When a terminal is in front, asks herdr which agent pane is focused; if it's pi, loads that pane's snapshot.
+func focusedPiSnapshot() -> PiSnapshot? {
+    guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, terminals.contains(app) else { return nil }
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let herdr = Process()
+    herdr.executableURL = home.appendingPathComponent(".local/bin/herdr")
+    herdr.arguments = ["agent", "list"]
+    let output = Pipe()
+    herdr.standardOutput = output
+    herdr.standardError = FileHandle.nullDevice
+    guard (try? herdr.run()) != nil else { return nil }
+    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) { if herdr.isRunning { herdr.terminate() } }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    herdr.waitUntilExit()
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let agents = (json["result"] as? [String: Any])?["agents"] as? [[String: Any]],
+          let focused = agents.first(where: { $0["focused"] as? Bool == true }),
+          focused["agent"] as? String == "pi", let pane = focused["pane_id"] as? String else { return nil }
+    let file = home.appendingPathComponent(".cache/cohere-dictate/pi/\(pane.replacingOccurrences(of: ":", with: "_")).json")
+    guard let snapshotData = try? Data(contentsOf: file),
+          let snapshot = try? JSONDecoder().decode(PiSnapshot.self, from: snapshotData),
+          kill(snapshot.pid, 0) == 0 else { return nil }  // a snapshot left by a pi that died
+    return snapshot
+}
+
+/// Sends the prompt, with the dictated text appended when there is one, to the LLM.
+func ask(_ prompt: Prompt, dictated: String?, maxTokens: Int, done: @escaping (Data?, Error?, Double) -> Void) {
+    let user = prompt.prefix + (dictated.map { "Dictated: \($0)" } ?? "")
+    let body: [String: Any] = ["model": llmModel, "temperature": 0, "max_tokens": maxTokens,
                                "reasoning_effort": "none",  // thinking models would spend the whole budget thinking
-                               "messages": [["role": "system", "content": system], ["role": "user", "content": user]]]
+                               "messages": [["role": "system", "content": prompt.system], ["role": "user", "content": user]]]
     var request = URLRequest(url: llmURL, timeoutInterval: 5)  // a busy local server can take a few seconds
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = try? JSONSerialization.data(withJSONObject: body)
     let t0 = Date()
-    URLSession.shared.dataTask(with: request) { data, _, error in
-        let ms = Date().timeIntervalSince(t0) * 1000
+    URLSession.shared.dataTask(with: request) { data, _, error in done(data, error, Date().timeIntervalSince(t0) * 1000) }.resume()
+}
+
+/// Has the LLM process the prompt while the person is still speaking, so it is cached when the real request comes.
+func warmUp(_ prompt: Prompt) {
+    ask(prompt, dictated: nil, maxTokens: 1) { _, error, ms in
+        if let error { log(String(format: "LLM warm-up failed after %.0f ms: %@", ms, error.localizedDescription)) }
+    }
+}
+
+/// Asks the local LLM to fix misheard words from the context. Falls back to the transcript as it is when the LLM is
+/// down, slower than 5 s, or answers with something that isn't a correction (empty, or half or twice as long).
+func correct(_ text: String, prompt: Prompt, done: @escaping (String) -> Void) {
+    ask(prompt, dictated: text, maxTokens: text.utf8.count + 64) { data, error, ms in
         guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]], let message = choices.first?["message"] as? [String: Any],
               let fixed = (message["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
@@ -227,9 +294,12 @@ func correct(_ text: String, context: Context, done: @escaping (String) -> Void)
             log(String(format: "LLM answer ignored after %.0f ms (not a correction): %@", ms, fixed))
             return done(text)
         }
-        log(String(format: "LLM %.0f ms in %@ (%@): %@", ms, context.app, context.window, fixed == text ? "unchanged" : "→ " + fixed))
+        let usage = json["usage"] as? [String: Any]
+        let cached = (usage?["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int ?? 0
+        log(String(format: "LLM %.0f ms, %d of %d prompt tokens cached (%@): %@", ms, cached,
+                   usage?["prompt_tokens"] as? Int ?? 0, prompt.label, fixed == text ? "unchanged" : "→ " + fixed))
         done(fixed)
-    }.resume()
+    }
 }
 
 /// Puts the text on the clipboard, presses ⌘V in the focused app, then puts the old clipboard back.
@@ -271,6 +341,14 @@ InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
         recordingWith = id.id
         if id.id == 2 { enableAccessibilityTree() }
         startRecording()
+        if id.id == 2 {
+            // In parallel with recording: find where the text goes, build the prompt, and warm the LLM's cache with it.
+            contextQueue.async {
+                let prompt = buildPrompt()
+                pendingPrompt = prompt
+                warmUp(prompt)
+            }
+        }
     }
     if !pressed && recordingWith == id.id { recordingWith = 0; stopRecording(useLLM: id.id == 2) }
     return noErr
