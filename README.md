@@ -61,7 +61,7 @@ tools/make-dictate-app.sh             # builds ~/Applications/CohereDictate.app
 open ~/Applications/CohereDictate.app
 ```
 
-The first time, allow the Microphone and, in System Settings → Privacy & Security → Accessibility, CohereDictate (it pastes with ⌘V and puts your clipboard back afterwards). Add it to Login Items to start it at login. The app is signed ad hoc, so after a rebuild macOS may ask for Accessibility again. To use another key, set it and restart the app: `defaults write local.cohere-dictate hotkey "cmd+shift+d"` (modifiers ctrl, opt, shift, cmd; keys a-z, 0-9, f1-f12, space, return, tab, esc). To dictate in another language, run the binary inside the app with `--language de` (or `auto`); `--verbatim` keeps fillers.
+The first time, allow the Microphone and, in System Settings → Privacy & Security → Accessibility, CohereDictate (it pastes with ⌘V and puts your clipboard back afterwards). Add it to Login Items to start it at login. The app is signed ad hoc, so macOS treats every rebuild as a new app: if it records but doesn't paste (the text is left on the clipboard and the log says so), run `tccutil reset Accessibility local.cohere-dictate`, reopen the app and allow it again. To use another key, set it and restart the app: `defaults write local.cohere-dictate hotkey "cmd+shift+d"` (modifiers ctrl, opt, shift, cmd; keys a-z, 0-9, f1-f12, space, return, tab, esc). To dictate in another language, run the binary inside the app with `--language de` (or `auto`); `--verbatim` keeps fillers.
 
 ## Use it from Swift
 

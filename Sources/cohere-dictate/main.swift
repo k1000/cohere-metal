@@ -138,6 +138,8 @@ func paste(_ text: String) {
     }
     board.clearContents()
     board.setString(text, forType: .string)
+    // Without Accessibility permission macOS drops the ⌘V silently, so leave the text on the clipboard instead.
+    guard AXIsProcessTrusted() else { log("cohere-dictate: no Accessibility permission; the text is on the clipboard"); return }
     for down in [true, false] {
         let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: down)
         event?.flags = .maskCommand
