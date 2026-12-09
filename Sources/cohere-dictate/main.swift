@@ -3,7 +3,8 @@
 // The second hotkey (⌃⌥⇧Space) first has a local LLM fix misheard words, using the text around the cursor.
 // Usage: cohere-dictate [--language <code>|auto] [--verbatim] [-hotkey cmd+shift+d]
 // Settings (then restart the app): defaults write local.cohere-dictate <name> <value>, with names hotkey, llmHotkey,
-// llmURL (an OpenAI-style chat completions URL, default Splash's on localhost:8000) and llmModel.
+// llmURL (an OpenAI-style chat completions URL, default Splash's on localhost:8000) and llmModel, and the fallback
+// when Splash isn't ready: fallbackURL (default Qwen's Token Plan; "" turns it off) and fallbackModel.
 import AppKit
 import AVFoundation
 import Carbon.HIToolbox
@@ -65,6 +66,9 @@ let llmURL: URL = {
     return url
 }()
 let llmModel = UserDefaults.standard.string(forKey: "llmModel") ?? "AtomicChat/Qwen4-35B-A3B-Pi-LoRA"
+let fallbackURLSpec = UserDefaults.standard.string(forKey: "fallbackURL")
+    ?? "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+let fallbackModel = UserDefaults.standard.string(forKey: "fallbackModel") ?? "qwen3.8-flash"
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
@@ -153,7 +157,10 @@ func stopRecording(useLLM: Bool) {
                 return
             }
             DispatchQueue.main.async { if recordingWith == 0 { showIcon(recording: false, correcting: true) } }
-            correct(text, prompt: prompt) { fixed in
+            // Splash answered the warm-up: its model is loaded and fast. Otherwise it's cold, busy or down: ask the fallback first.
+            let warm = warmLock.withLock { splashWarm }
+            let endpoints = (warm ? [splash, fallback] : [fallback, splash]).compactMap { $0 }
+            correct(text, prompt: prompt, using: endpoints) { fixed in
                 DispatchQueue.main.async {
                     if recordingWith == 0 { showIcon(recording: false) }
                     paste(fixed)
@@ -267,45 +274,80 @@ func focusedPiSnapshot() -> PiSnapshot? {
     return snapshot
 }
 
-/// Sends the prompt, with the dictated text appended when there is one, to the LLM.
-func ask(_ prompt: Prompt, dictated: String?, maxTokens: Int, done: @escaping (Data?, Error?, Double) -> Void) {
+/// An OpenAI-style chat completions server, and the request field that turns its model's thinking off
+/// (thinking models would spend the whole token budget thinking).
+struct Endpoint { let name: String; let url: URL; let model: String; let key: String?; let noThinking: [String: Any] }
+
+let splash = Endpoint(name: "Splash", url: llmURL, model: llmModel, key: nil, noThinking: ["reasoning_effort": "none"])
+
+/// Qwen's Token Plan, with the key pi keeps in the Keychain. Read on first use (Swift initializes globals lazily);
+/// nil when turned off or there's no key.
+let fallback: Endpoint? = {
+    guard !fallbackURLSpec.isEmpty, let url = URL(string: fallbackURLSpec) else { return nil }
+    let security = Process()
+    security.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+    security.arguments = ["find-generic-password", "-a", "pi", "-s", "pi-qwencloud-token-plan-api-key", "-w"]
+    let output = Pipe()
+    security.standardOutput = output
+    security.standardError = FileHandle.nullDevice
+    guard (try? security.run()) != nil else { return nil }
+    let key = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    security.waitUntilExit()
+    guard security.terminationStatus == 0, !key.isEmpty else { log("cohere-dictate: no fallback LLM key in the Keychain"); return nil }
+    return Endpoint(name: "Qwen", url: url, model: fallbackModel, key: key, noThinking: ["enable_thinking": false])
+}()
+
+let warmLock = NSLock()
+var splashWarm = false  // whether Splash answered this dictation's warm-up, i.e. its model is loaded and fast
+
+/// Sends the prompt, with the dictated text appended when there is one, to an LLM.
+func ask(_ endpoint: Endpoint, _ prompt: Prompt, dictated: String?, maxTokens: Int,
+         done: @escaping (Data?, Error?, Double) -> Void) {
     let user = prompt.prefix + (dictated.map { "Dictated: \($0)" } ?? "")
-    let body: [String: Any] = ["model": llmModel, "temperature": 0, "max_tokens": maxTokens,
-                               "reasoning_effort": "none",  // thinking models would spend the whole budget thinking
+    var body: [String: Any] = ["model": endpoint.model, "temperature": 0, "max_tokens": maxTokens,
                                "messages": [["role": "system", "content": prompt.system], ["role": "user", "content": user]]]
-    var request = URLRequest(url: llmURL, timeoutInterval: 5)  // a busy local server can take a few seconds
+    body.merge(endpoint.noThinking) { $1 }
+    var request = URLRequest(url: endpoint.url, timeoutInterval: 5)  // a busy server can take a few seconds
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    if let key = endpoint.key { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
     request.httpBody = try? JSONSerialization.data(withJSONObject: body)
     let t0 = Date()
     URLSession.shared.dataTask(with: request) { data, _, error in done(data, error, Date().timeIntervalSince(t0) * 1000) }.resume()
 }
 
-/// Has the LLM process the prompt while the person is still speaking, so it is cached when the real request comes.
+/// Has Splash process the prompt while the person is still speaking, so it is cached when the real request comes;
+/// its answer also tells whether Splash is ready.
 func warmUp(_ prompt: Prompt) {
-    ask(prompt, dictated: nil, maxTokens: 1) { _, error, ms in
-        if let error { log(String(format: "LLM warm-up failed after %.0f ms: %@", ms, error.localizedDescription)) }
+    warmLock.withLock { splashWarm = false }
+    ask(splash, prompt, dictated: nil, maxTokens: 1) { data, error, ms in
+        if let error { return log(String(format: "Splash warm-up failed after %.0f ms: %@", ms, error.localizedDescription)) }
+        if data != nil { warmLock.withLock { splashWarm = true } }
     }
 }
 
-/// Asks the local LLM to fix misheard words from the context. Falls back to the transcript as it is when the LLM is
-/// down, slower than 5 s, or answers with something that isn't a correction (empty, or half or twice as long).
-func correct(_ text: String, prompt: Prompt, done: @escaping (String) -> Void) {
-    ask(prompt, dictated: text, maxTokens: text.utf8.count + 64) { data, error, ms in
+/// Asks the LLMs in turn to fix misheard words from the context, moving on when one is down, slower than 5 s, or
+/// refuses (e.g. out of quota). Pastes the transcript as it is when none answers, or when the answer isn't a correction
+/// (empty, or half or twice as long).
+func correct(_ text: String, prompt: Prompt, using endpoints: [Endpoint], done: @escaping (String) -> Void) {
+    guard let endpoint = endpoints.first else { log("no LLM answered; pasting the transcript"); return done(text) }
+    ask(endpoint, prompt, dictated: text, maxTokens: text.utf8.count + 64) { data, error, ms in
         guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]], let message = choices.first?["message"] as? [String: Any],
               let fixed = (message["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-            log(String(format: "LLM failed after %.0f ms (%@); pasting the transcript", ms, error?.localizedDescription ?? "bad answer"))
-            return done(text)
+            let reason = error?.localizedDescription ?? data.map { String(decoding: $0.prefix(200), as: UTF8.self) } ?? "no answer"
+            log(String(format: "%@ failed after %.0f ms: %@", endpoint.name, ms, reason))
+            return correct(text, prompt: prompt, using: Array(endpoints.dropFirst()), done: done)
         }
         let ratio = Double(fixed.count) / Double(text.count)
         guard !fixed.isEmpty, ratio >= 0.5, ratio <= 2 else {
-            log(String(format: "LLM answer ignored after %.0f ms (not a correction): %@", ms, fixed))
+            log(String(format: "%@ answer ignored after %.0f ms (not a correction): %@", endpoint.name, ms, fixed))
             return done(text)
         }
         let usage = json["usage"] as? [String: Any]
         let cached = (usage?["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int ?? 0
-        log(String(format: "LLM %.0f ms, %d of %d prompt tokens cached (%@): %@", ms, cached,
+        log(String(format: "%@ %.0f ms, %d of %d prompt tokens cached (%@): %@", endpoint.name, ms, cached,
                    usage?["prompt_tokens"] as? Int ?? 0, prompt.label, fixed == text ? "unchanged" : "→ " + fixed))
         done(fixed)
     }
