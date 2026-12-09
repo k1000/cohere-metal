@@ -17,6 +17,7 @@ let package = Package(
             swiftSettings: [.unsafeFlags(["-Ounchecked"])]
         ),
         .executableTarget(name: "cohere-metal", dependencies: ["CohereMetal"]),
+        .executableTarget(name: "cohere-dictate", dependencies: ["CohereMetal"]),
     ],
     swiftLanguageModes: [.v5]
 )
