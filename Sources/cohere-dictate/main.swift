@@ -70,6 +70,8 @@ let llmModel = UserDefaults.standard.string(forKey: "llmModel") ?? "AtomicChat/Q
 let fallbackURLSpec = UserDefaults.standard.string(forKey: "fallbackURL")
     ?? "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
 let fallbackModel = UserDefaults.standard.string(forKey: "fallbackModel") ?? "qwen3.8-flash"
+// The person's own terms (names, tools, projects), sent with every LLM correction, e.g. "pi (the coding agent), herdr".
+let vocabulary = UserDefaults.standard.string(forKey: "vocabulary") ?? ""
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
@@ -228,6 +230,8 @@ var pendingPrompt: Prompt?
 
 /// The prompt for wherever the text is going: the focused pi pane's snapshot, or else the focused field's text.
 func buildPrompt() -> Prompt {
+    // First, as it never changes: it stays in the LLM's prompt cache.
+    let terms = vocabulary.isEmpty ? "" : "Vocabulary (the user's own terms; prefer them for words that sound alike): \(vocabulary)\n\n"
     if let pi = focusedPiSnapshot() {
         let recent = pi.recent.map { "\($0.role): \($0.text)" }.joined(separator: "\n")
         return Prompt(system: """
@@ -236,7 +240,7 @@ func buildPrompt() -> Prompt {
             that were clearly misheard (names, technical terms, code identifiers, file names). Do not rephrase, answer, \
             explain or add anything. Output only the corrected dictated text.
             """,
-            prefix: "Project: \(pi.project)\n\(pi.readme)\n\nRecent conversation:\n\(recent)\n\nFiles: \(pi.files.joined(separator: ", "))\n\n",
+            prefix: terms + "Project: \(pi.project)\n\(pi.readme)\n\nRecent conversation:\n\(recent)\n\nFiles: \(pi.files.joined(separator: ", "))\n\n",
             label: "pi: \(pi.project)")
     }
     let context = readContext()
@@ -246,7 +250,7 @@ func buildPrompt() -> Prompt {
         terms, code identifiers), and match the casing and style of the surrounding text. Do not rephrase, answer, explain \
         or add anything. Output only the corrected dictated text.
         """,
-        prefix: "Window: \(context.window)\nText before the cursor: \(context.before)\nText after the cursor: \(context.after)\n",
+        prefix: terms + "Window: \(context.window)\nText before the cursor: \(context.before)\nText after the cursor: \(context.after)\n",
         label: context.app)
 }
 
