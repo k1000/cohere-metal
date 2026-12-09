@@ -1,7 +1,9 @@
 // cohere-dictate: hold the hotkey (⌃⌥Space by default), speak, release; the transcript is pasted into the focused text field.
 // Runs as a menu-bar app (a microphone, red while recording). Needs Microphone and Accessibility permission (for pasting).
+// The second hotkey (⌃⌥⇧Space) first has a local LLM fix misheard words, using the text around the cursor.
 // Usage: cohere-dictate [--language <code>|auto] [--verbatim] [-hotkey cmd+shift+d]
-// The hotkey is a setting: defaults write local.cohere-dictate hotkey "cmd+shift+d" (then restart the app).
+// Settings (then restart the app): defaults write local.cohere-dictate <name> <value>, with names hotkey, llmHotkey,
+// llmURL (an OpenAI-style chat completions URL, default Splash's on localhost:8000) and llmModel.
 import AppKit
 import AVFoundation
 import Carbon.HIToolbox
@@ -46,11 +48,23 @@ func parseHotkey(_ spec: String) -> (key: Int, modifiers: Int, label: String)? {
 }
 
 // UserDefaults reads both `defaults write local.cohere-dictate hotkey ...` and a `-hotkey ...` command-line argument.
-let hotkeySpec = UserDefaults.standard.string(forKey: "hotkey") ?? "ctrl+opt+space"
-guard let hotkey = parseHotkey(hotkeySpec) else {
-    log("cohere-dictate: can't read hotkey \"\(hotkeySpec)\"; use modifiers ctrl, opt, shift, cmd and a key a-z, 0-9, f1-f12, space, return, tab or esc, e.g. cmd+shift+d")
-    exit(2)
+func hotkeySetting(_ name: String, default fallback: String) -> (key: Int, modifiers: Int, label: String) {
+    let spec = UserDefaults.standard.string(forKey: name) ?? fallback
+    guard let hotkey = parseHotkey(spec) else {
+        log("cohere-dictate: can't read \(name) \"\(spec)\"; use modifiers ctrl, opt, shift, cmd and a key a-z, 0-9, f1-f12, space, return, tab or esc, e.g. cmd+shift+d")
+        exit(2)
+    }
+    return hotkey
 }
+let hotkey = hotkeySetting("hotkey", default: "ctrl+opt+space")
+let llmHotkey = hotkeySetting("llmHotkey", default: "ctrl+opt+shift+space")  // dictate, then fix misheard words with the LLM
+// A plain global, not a top-level `guard let`: the hotkey callback reaches it and can't capture locals.
+let llmURL: URL = {
+    let spec = UserDefaults.standard.string(forKey: "llmURL") ?? "http://localhost:8000/v1/chat/completions"
+    guard let url = URL(string: spec) else { log("cohere-dictate: can't read llmURL \"\(spec)\""); exit(2) }
+    return url
+}()
+let llmModel = UserDefaults.standard.string(forKey: "llmModel") ?? "AtomicChat/Qwen4-35B-A3B-Pi-LoRA"
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
@@ -63,14 +77,16 @@ let work = DispatchQueue(label: "engine")  // every Engine call runs here, one a
 let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 showIcon(recording: false)
 
-/// The menu-bar icon: SF Symbols' microphone, drawn in the menu bar's own color, filled and red while recording.
-func showIcon(recording: Bool) {
-    status.button?.image = NSImage(systemSymbolName: recording ? "mic.fill" : "mic",
-                                   accessibilityDescription: recording ? "Dictating" : "Dictation")
+/// The menu-bar icon: SF Symbols' microphone, drawn in the menu bar's own color, filled and red while recording,
+/// and a wand while the LLM corrects the text.
+func showIcon(recording: Bool, correcting: Bool = false) {
+    status.button?.image = NSImage(systemSymbolName: correcting ? "wand.and.stars" : recording ? "mic.fill" : "mic",
+                                   accessibilityDescription: correcting ? "Correcting" : recording ? "Dictating" : "Dictation")
     status.button?.contentTintColor = recording ? .systemRed : nil
 }
 status.menu = NSMenu()
 status.menu?.addItem(NSMenuItem(title: "Hold \(hotkey.label) to dictate", action: nil, keyEquivalent: ""))
+status.menu?.addItem(NSMenuItem(title: "Hold \(llmHotkey.label) to dictate and fix words from context", action: nil, keyEquivalent: ""))
 status.menu?.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
 // Permissions: the system prompts once for each.
@@ -114,7 +130,7 @@ func startRecording() {
     warmTimer = timer
 }
 
-func stopRecording() {
+func stopRecording(useLLM: Bool) {
     warmTimer?.cancel()
     warmTimer = nil
     audio.inputNode.removeTap(onBus: 0)
@@ -122,12 +138,98 @@ func stopRecording() {
     showIcon(recording: false)
     let clip = samplesLock.withLock { samples }
     guard clip.count > 16000 / 4 else { return }  // under a quarter second: an accidental tap
+    let context = useLLM ? readContext() : nil
     work.async {
         let t0 = Date()
         guard let text = try? engine.transcribe(clip, mode: mode, language: language).text, !text.isEmpty else { return }
         log(String(format: "%.1f s of audio in %.0f ms: %@", Double(clip.count) / 16000, Date().timeIntervalSince(t0) * 1000, text))
-        DispatchQueue.main.async { paste(text) }
+        guard let context else { DispatchQueue.main.async { paste(text) }; return }
+        DispatchQueue.main.async { if recordingWith == 0 { showIcon(recording: false, correcting: true) } }
+        correct(text, context: context) { fixed in
+            DispatchQueue.main.async {
+                if recordingWith == 0 { showIcon(recording: false) }
+                paste(fixed)
+            }
+        }
     }
+}
+
+/// Where the text is going: the app, its window (a browser's page title) and the text around the cursor.
+struct Context { var app = "", window = "", before = "", after = "" }
+
+/// Chromium and Electron apps build their accessibility tree only once a client asks, so ask when recording starts.
+func enableAccessibilityTree() {
+    guard let front = NSWorkspace.shared.frontmostApplication else { return }
+    AXUIElementSetAttributeValue(AXUIElementCreateApplication(front.processIdentifier), "AXManualAccessibility" as CFString, kCFBooleanTrue)
+}
+
+/// Reads the context of the focused text field through Accessibility. Password fields are never read.
+func readContext() -> Context {
+    var context = Context()
+    guard let front = NSWorkspace.shared.frontmostApplication else { return context }
+    context.app = front.localizedName ?? ""
+    func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+    let appElement = AXUIElementCreateApplication(front.processIdentifier)
+    if let window = attribute(appElement, "AXFocusedWindow") {
+        context.window = attribute(window as! AXUIElement, "AXTitle") as? String ?? ""
+    }
+    guard let focused = attribute(appElement, "AXFocusedUIElement") else { return context }
+    let field = focused as! AXUIElement
+    guard attribute(field, "AXSubrole") as? String != "AXSecureTextField",
+          let value = attribute(field, "AXValue") as? String else { return context }
+    let text = value as NSString
+    var selection = CFRange(location: text.length, length: 0)
+    if let range = attribute(field, "AXSelectedTextRange") { AXValueGetValue(range as! AXValue, .cfRange, &selection) }
+    let start = min(max(selection.location, 0), text.length)
+    let end = min(start + max(selection.length, 0), text.length)
+    let from = max(0, start - 1000), to = min(text.length, end + 200)
+    context.before = text.substring(with: NSRange(location: from, length: start - from))
+    context.after = text.substring(with: NSRange(location: end, length: to - end))
+    return context
+}
+
+/// Asks the local LLM to fix misheard words from the context. Falls back to the transcript as it is when the LLM is
+/// down, slower than 5 s, or answers with something that isn't a correction (empty, or half or twice as long).
+func correct(_ text: String, context: Context, done: @escaping (String) -> Void) {
+    let system = """
+    You correct speech-recognition errors. The user dictated text that will be inserted at the cursor in \(context.app). \
+    Using the window title and the text around the cursor, fix only words that were clearly misheard (names, technical \
+    terms, code identifiers), and match the casing and style of the surrounding text. Do not rephrase, answer, explain \
+    or add anything. Output only the corrected dictated text.
+    """
+    let user = """
+    Window: \(context.window)
+    Text before the cursor: \(context.before)
+    Text after the cursor: \(context.after)
+    Dictated: \(text)
+    """
+    let body: [String: Any] = ["model": llmModel, "temperature": 0, "max_tokens": text.utf8.count + 64,
+                               "reasoning_effort": "none",  // thinking models would spend the whole budget thinking
+                               "messages": [["role": "system", "content": system], ["role": "user", "content": user]]]
+    var request = URLRequest(url: llmURL, timeoutInterval: 5)  // a busy local server can take a few seconds
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    let t0 = Date()
+    URLSession.shared.dataTask(with: request) { data, _, error in
+        let ms = Date().timeIntervalSince(t0) * 1000
+        guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]], let message = choices.first?["message"] as? [String: Any],
+              let fixed = (message["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            log(String(format: "LLM failed after %.0f ms (%@); pasting the transcript", ms, error?.localizedDescription ?? "bad answer"))
+            return done(text)
+        }
+        let ratio = Double(fixed.count) / Double(text.count)
+        guard !fixed.isEmpty, ratio >= 0.5, ratio <= 2 else {
+            log(String(format: "LLM answer ignored after %.0f ms (not a correction): %@", ms, fixed))
+            return done(text)
+        }
+        log(String(format: "LLM %.0f ms in %@ (%@): %@", ms, context.app, context.window, fixed == text ? "unchanged" : "→ " + fixed))
+        done(fixed)
+    }.resume()
 }
 
 /// Puts the text on the clipboard, presses ⌘V in the focused app, then puts the old clipboard back.
@@ -155,21 +257,31 @@ func paste(_ text: String) {
     }
 }
 
-// The global hotkey through Carbon: reports both press and release, and needs no Input Monitoring permission.
-var recording = false
+// The global hotkeys through Carbon: they report both press and release, and need no Input Monitoring permission.
+// Hotkey 1 pastes the transcript as it is; hotkey 2 has the LLM fix it first.
+var recordingWith: UInt32 = 0  // the id of the hotkey being held, 0 when not recording
 var handlerSpecs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
                     EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
 InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+    var id = EventHotKeyID()
+    GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                      MemoryLayout<EventHotKeyID>.size, nil, &id)
     let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
-    if pressed && !recording { recording = true; startRecording() }
-    if !pressed && recording { recording = false; stopRecording() }
+    if pressed && recordingWith == 0 {
+        recordingWith = id.id
+        if id.id == 2 { enableAccessibilityTree() }
+        startRecording()
+    }
+    if !pressed && recordingWith == id.id { recordingWith = 0; stopRecording(useLLM: id.id == 2) }
     return noErr
 }, 2, &handlerSpecs, nil, nil)
-var hotKey: EventHotKeyRef?
-let registered = RegisterEventHotKey(UInt32(hotkey.key), UInt32(hotkey.modifiers),
-                                     EventHotKeyID(signature: OSType(0x4344_4354), id: 1),  // 'CDCT'
-                                     GetApplicationEventTarget(), 0, &hotKey)
-if registered != noErr { log("cohere-dictate: \(hotkey.label) is taken by another app (error \(registered))"); exit(2) }
+var hotKeys: [EventHotKeyRef?] = [nil, nil]
+for (i, key) in [hotkey, llmHotkey].enumerated() {
+    let registered = RegisterEventHotKey(UInt32(key.key), UInt32(key.modifiers),
+                                         EventHotKeyID(signature: OSType(0x4344_4354), id: UInt32(i + 1)),  // 'CDCT'
+                                         GetApplicationEventTarget(), 0, &hotKeys[i])
+    if registered != noErr { log("cohere-dictate: \(key.label) is taken by another app (error \(registered))"); exit(2) }
+}
 
-log("cohere-dictate: ready, hold \(hotkey.label) to dictate")
+log("cohere-dictate: ready, hold \(hotkey.label) to dictate, \(llmHotkey.label) to dictate and fix words from context")
 app.run()
