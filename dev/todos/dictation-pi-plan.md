@@ -412,7 +412,7 @@ The user grants Accessibility again (rebuild = new app to macOS).
 - [ ] **Step 1: README** — after the paragraph about the hotkey setting, add:
 
 ```markdown
-Hold **⌃⌥⇧Space** instead to have a local LLM fix misheard words before pasting (default: [Splash](https://github.com/incoai) on `localhost:8000`; set `llmURL` and `llmModel` for another OpenAI-style server). It reads the focused field's text around the cursor, or, in a [herdr](https://herdr.dev) pane running pi, the project's README opening, the recent conversation and the files pi touched: install `tools/pi/dictation-context.ts` with `ln -s "$PWD/tools/pi/dictation-context.ts" ~/.pi/agent/extensions/`. All of it is gathered while you speak, and the LLM pre-processes it before you let go.
+Hold **⌃⌥⇧Space** instead to have a local LLM fix misheard words before pasting (default: Splash on `localhost:8000`; set `llmURL` and `llmModel` for another OpenAI-style server). It reads the focused field's text around the cursor, or, in a [herdr](https://herdr.dev) pane running pi, the project's README opening, the recent conversation and the files pi touched: install `tools/pi/dictation-context.ts` with `ln -s "$PWD/tools/pi/dictation-context.ts" ~/.pi/agent/extensions/`. All of it is gathered while you speak, and the LLM pre-processes it before you let go.
 ```
 
 - [ ] **Step 2: Fill the spec's Review section and tick its Todo** with what was verified (Task 4 results).
