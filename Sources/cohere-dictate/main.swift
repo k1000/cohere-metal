@@ -1,5 +1,5 @@
 // cohere-dictate: hold the hotkey (⌃⌥Space by default), speak, release; the transcript is pasted into the focused text field.
-// Runs as a menu-bar app (🎙 idle, 🔴 recording). Needs Microphone and Accessibility permission (for pasting).
+// Runs as a menu-bar app (a microphone, red while recording). Needs Microphone and Accessibility permission (for pasting).
 // Usage: cohere-dictate [--language <code>|auto] [--verbatim] [-hotkey cmd+shift+d]
 // The hotkey is a setting: defaults write local.cohere-dictate hotkey "cmd+shift+d" (then restart the app).
 import AppKit
@@ -61,7 +61,14 @@ let work = DispatchQueue(label: "engine")  // every Engine call runs here, one a
 
 // Menu-bar item: shows the state and offers Quit.
 let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-status.button?.title = "🎙"
+showIcon(recording: false)
+
+/// The menu-bar icon: SF Symbols' microphone, drawn in the menu bar's own color, filled and red while recording.
+func showIcon(recording: Bool) {
+    status.button?.image = NSImage(systemSymbolName: recording ? "mic.fill" : "mic",
+                                   accessibilityDescription: recording ? "Dictating" : "Dictation")
+    status.button?.contentTintColor = recording ? .systemRed : nil
+}
 status.menu = NSMenu()
 status.menu?.addItem(NSMenuItem(title: "Hold \(hotkey.label) to dictate", action: nil, keyEquivalent: ""))
 status.menu?.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -98,7 +105,7 @@ func startRecording() {
         samplesLock.withLock { samples.append(contentsOf: chunk) }
     }
     do { try audio.start() } catch { log("cohere-dictate: can't start the microphone: \(error)"); input.removeTap(onBus: 0); return }
-    status.button?.title = "🔴"
+    showIcon(recording: true)
     // Keep the GPU's clocks up while the person speaks, so the transcription on release is fast (README, "Latency after idle").
     let timer = DispatchSource.makeTimerSource(queue: work)
     timer.schedule(deadline: .now(), repeating: .milliseconds(200))
@@ -112,7 +119,7 @@ func stopRecording() {
     warmTimer = nil
     audio.inputNode.removeTap(onBus: 0)
     audio.stop()
-    status.button?.title = "🎙"
+    showIcon(recording: false)
     let clip = samplesLock.withLock { samples }
     guard clip.count > 16000 / 4 else { return }  // under a quarter second: an accidental tap
     work.async {
