@@ -151,7 +151,7 @@ func stopRecording(useLLM: Bool) {
     audio.stop()
     showIcon(recording: false)
     let clip = samplesLock.withLock { samples }
-    guard clip.count > 16000 / 4 else { return }  // under a quarter second: an accidental tap
+    guard clip.count > 16000 / 4 else { return log("ignored: held under a quarter second") }  // an accidental tap
     contextQueue.async {
         // Queued after this dictation's own press (which builds the prompt) and before any later one, so it gets its own prompt.
         let prompt = useLLM ? pendingPrompt : nil
