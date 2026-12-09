@@ -9,6 +9,7 @@
 import AppKit
 import AVFoundation
 import Carbon.HIToolbox
+import CoreAudio
 import CohereMetal
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -96,6 +97,9 @@ status.menu?.addItem(NSMenuItem(title: "Hold \(hotkey.label) to dictate", action
 status.menu?.addItem(NSMenuItem(title: "Hold \(llmHotkey.label) to dictate and fix words from context", action: nil, keyEquivalent: ""))
 status.menu?.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
+// Quitting mid-dictation must not leave the sound muted.
+NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in unmuteOutput() }
+
 // Permissions: the system prompts once for each.
 AVCaptureDevice.requestAccess(for: .audio) { ok in if !ok { log("cohere-dictate: microphone access denied") } }
 if !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) {
@@ -122,7 +126,10 @@ func startRecording() {
             DispatchQueue.main.async {
                 guard recordingWith != 0 else { return }
                 showIcon(recording: true)
-                NSSound(named: "Tink")?.play()
+                let tink = NSSound(named: "Tink")
+                tink?.play()
+                // Then silence music and videos until the key is released (after the Tink, so it is heard).
+                DispatchQueue.main.asyncAfter(deadline: .now() + (tink?.duration ?? 0)) { if recordingWith != 0 { muteOutput() } }
             }
         }
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / format.sampleRate) + 1
@@ -147,6 +154,7 @@ func startRecording() {
 }
 
 func stopRecording(useLLM: Bool) {
+    unmuteOutput()
     warmTimer?.cancel()
     warmTimer = nil
     audio.inputNode.removeTap(onBus: 0)
@@ -183,6 +191,33 @@ func stopRecording(useLLM: Bool) {
             }
         }
     }
+}
+
+/// The output device CohereDictate muted, to put back on release; nil when it didn't (nothing to undo).
+var mutedOutput: AudioDeviceID?
+var muteAddress = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioObjectPropertyScopeOutput,
+                                             mElement: kAudioObjectPropertyElementMain)
+
+/// Mutes the default output device, unless it is muted already or has no mute switch.
+func muteOutput() {
+    var device = AudioDeviceID(0), muted = UInt32(0)
+    var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                             mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    guard mutedOutput == nil,
+          AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr else { return }
+    size = UInt32(MemoryLayout<UInt32>.size)
+    guard AudioObjectGetPropertyData(device, &muteAddress, 0, nil, &size, &muted) == noErr, muted == 0 else { return }
+    var on = UInt32(1)
+    if AudioObjectSetPropertyData(device, &muteAddress, 0, nil, size, &on) == noErr { mutedOutput = device }
+}
+
+/// Unmutes the output device if CohereDictate muted it.
+func unmuteOutput() {
+    guard let device = mutedOutput else { return }
+    var off = UInt32(0)
+    AudioObjectSetPropertyData(device, &muteAddress, 0, nil, UInt32(MemoryLayout<UInt32>.size), &off)
+    mutedOutput = nil
 }
 
 /// Where the text is going: the app, its window (a browser's page title) and the text around the cursor.

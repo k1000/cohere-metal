@@ -54,7 +54,7 @@ The first run after a build takes a few seconds longer while macOS compiles the 
 
 ## Dictation
 
-`cohere-dictate` turns the engine into a system-wide dictation key: hold **⌃⌥Space**, speak, release, and the text is pasted into whatever text field has focus. It sits in the menu bar as a microphone (red while recording) and keeps the GPU warm while you talk, so the text lands about 20 ms after you let go.
+`cohere-dictate` turns the engine into a system-wide dictation key: hold **⌃⌥Space**, speak, release, and the text is pasted into whatever text field has focus. It sits in the menu bar as a microphone (red, with a soft Tink, once the microphone is listening; music and other sound are muted until you let go) and keeps the GPU warm while you talk, so the text lands about 20 ms after you let go.
 
 ```bash
 tools/make-dictate-app.sh             # builds ~/Applications/CohereDictate.app
