@@ -143,7 +143,10 @@ func stopRecording(useLLM: Bool) {
         let prompt = useLLM ? pendingPrompt : nil
         work.async {
             let t0 = Date()
-            guard let text = try? engine.transcribe(clip, mode: mode, language: language).text, !text.isEmpty else { return }
+            guard let text = try? engine.transcribe(clip, mode: mode, language: language).text, !text.isEmpty else {
+                // Silence: nothing said, or the microphone isn't allowed (macOS then records silence).
+                return log(String(format: "%.1f s of audio, no speech heard (check the Microphone permission if you spoke)", Double(clip.count) / 16000))
+            }
             log(String(format: "%.1f s of audio in %.0f ms: %@", Double(clip.count) / 16000, Date().timeIntervalSince(t0) * 1000, text))
             guard let prompt else {
                 DispatchQueue.main.async { paste(text) }
@@ -350,7 +353,9 @@ InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
         if id.id == 2 {
             // In parallel with recording: find where the text goes, build the prompt, and warm the LLM's cache with it.
             contextQueue.async {
+                let t0 = Date()
                 let prompt = buildPrompt()
+                log(String(format: "context for the LLM: %@ (%.0f ms)", prompt.label, Date().timeIntervalSince(t0) * 1000))
                 pendingPrompt = prompt
                 warmUp(prompt)
             }
