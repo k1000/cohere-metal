@@ -61,7 +61,19 @@ tools/make-dictate-app.sh             # builds ~/Applications/CohereDictate.app
 open ~/Applications/CohereDictate.app
 ```
 
-The first time, allow the Microphone and, in System Settings → Privacy & Security → Accessibility, CohereDictate (it pastes with ⌘V and puts your clipboard back afterwards). Add it to Login Items to start it at login. The app is signed ad hoc, so macOS treats every rebuild as a new app: if it records but doesn't paste (the text is left on the clipboard and the log says so), run `tccutil reset Accessibility local.cohere-dictate`, reopen the app and allow it again. To use another key, set it and restart the app: `defaults write local.cohere-dictate hotkey "cmd+shift+d"` (modifiers ctrl, opt, shift, cmd; keys a-z, 0-9, f1-f12, space, return, tab, esc). To dictate in another language, run the binary inside the app with `--language de` (or `auto`); `--verbatim` keeps fillers.
+The first time, allow the Microphone and, in System Settings → Privacy & Security → Accessibility, CohereDictate (it pastes with ⌘V and puts your clipboard back afterwards). Add it to Login Items to start it at login. The app is signed ad hoc, so macOS treats every rebuild as a new app: if it records but doesn't paste (the text is left on the clipboard and the log says so), run `tccutil reset Accessibility local.cohere-dictate`, reopen the app and allow it again. To dictate in another language, run the binary inside the app with `--language de` (or `auto`); `--verbatim` keeps fillers.
+
+**Shortcuts:** choose **Configure Shortcuts…** from the microphone menu to edit both dictation keys without Terminal. Use modifiers ctrl, opt, shift, cmd and keys a-z, 0-9, f1-f12, space, return, tab or esc. Both shortcuts need a modifier and must differ. Changes apply immediately and are saved only if both keys register; on failure, the app attempts to restore the previous bindings and reports any restoration failure. Enabled macOS shortcuts are rejected when saving (⌃⌥Space may already switch input languages); the menu warns about existing conflicts. This check is partial: other apps may still intercept a key. The command-line alternative still works: `defaults write local.cohere-dictate hotkey "ctrl+cmd+d"`, then restart. No shortcut is guaranteed conflict-free.
+
+**Diagnostics:** choose **Diagnostics…** from the microphone menu to check model loading, microphone/device availability, Accessibility and shortcut registration. A missing model or a failed hotkey registration leaves the menu available so you can inspect the problem. Microphone and existing-audio-file tests transcribe locally into the diagnostics window only—no LLM, cloud calls, speech generation or automatic paste. Microphone tests stop after 10 seconds or when you press Stop; audio files must be at most 30 seconds. Closing the window stops a test recording and discards late results. The clipboard test inserts a fixed phrase only into its own field and restores your clipboard; it does **not** prove global ⌘V delivery. To verify that last step, try ordinary dictation in your target app.
+
+When using a Bluetooth headset's microphone, macOS may reduce playback to mono headset quality while recording. CohereDictate releases the microphone audio engine after each recording so stereo playback can resume; merely stopping and retaining the engine can leave playback muffled. To avoid the quality change during recording too, select the Mac's built-in microphone as your input instead.
+
+The app builder keeps SwiftPM output in `~/Library/Caches/cohere-metal-build` on the internal SSD to avoid exFAT metadata/signing failures. Run the focused, model-free tests with:
+
+```bash
+swift test --scratch-path "$HOME/Library/Caches/cohere-metal-build" --filter CohereDictateTests
+```
 
 ### Fixing misheard words with an LLM
 

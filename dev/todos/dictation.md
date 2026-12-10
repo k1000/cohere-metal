@@ -55,3 +55,27 @@
 - [x] Verified: default ⌃⌥Space, `cmd+shift+d` → ⇧⌘D, `ctrl+f5` → ⌃F5, `Alt + Space` → ⌥Space, `hyper+x` → error;
       `defaults write` read by the packaged .app (⇧⌘9), test setting removed afterwards
 - [x] README line
+
+## Follow-up: shortcut menu and local diagnostics (2026-12-10)
+
+- [x] Configure both shortcuts from the menu, applying changes immediately; reject malformed/duplicate bindings and known enabled macOS conflicts.
+- [x] On registration failure, do not save settings; attempt to restore previous bindings and report any failed restoration.
+- [x] Keep the menu available for invalid shortcut settings, registration failures and missing models; show readiness/conflicts in Diagnostics.
+- [x] Local microphone test (manual stop or 10-second limit) and existing-audio-file test (30-second limit), with results confined to the diagnostics window and no LLM/cloud calls.
+- [x] Clipboard insertion test targets its own field, restores the clipboard and explicitly does not claim to verify global ⌘V delivery.
+- [x] Focused model-free Swift tests: 15 passed, covering parsing/conflicts, binding updates/rollback, diagnostic destination isolation and bounded audio decoding.
+- [x] Release build; isolated app packaging and strict signature verification. Build output uses an internal-SSD cache to avoid exFAT metadata/signing errors.
+- [x] Install/relaunch the new app at `~/Applications/CohereDictate.app`; strict signature verification passes and the new menu starts. Existing shortcut/vocabulary preferences preserved.
+- [x] Verify the native Diagnostics menu and live microphone start/stop, including closing the window during capture (see Bluetooth follow-up below).
+- [ ] Re-enable Accessibility for the rebuilt app (startup reports it is not granted), then verify shortcut editing and global paste in target apps. Accessibility settings opened for the user.
+
+Verification: `swift test --scratch-path "$HOME/Library/Caches/cohere-metal-build" --filter CohereDictateTests` and `swift build --scratch-path "$HOME/Library/Caches/cohere-metal-build" -c release --product cohere-dictate`. No AuK was used.
+
+## Follow-up: muffled Bluetooth playback after release (2026-12-10)
+
+- Cause confirmed: output was not muted, but Nothing Ear (a) stayed at 16 kHz mono after recording. Quitting CohereDictate restored 44.1 kHz stereo. The retained AVAudioEngine/input graph kept the Bluetooth headset profile active after `stop()`.
+- [x] Create a fresh capture engine per recording; remove its tap, stop it and release the owning reference on completion. Failed starts also leave no retained engine.
+- [x] Regression test reproduces stop-without-release retaining the engine, then passes with release; repeated release is safe. All 17 focused tests pass without opening the microphone.
+- [x] Build, sign, install and relaunch the patch.
+- [x] Live native Diagnostics test with the actual headset: 44.1 kHz stereo before, 16 kHz mono during capture, 44.1 kHz stereo after Stop. Repeated with window close during capture: stereo restored again; output unmuted.
+- Muting behavior left unchanged: lowering volume would not fix a retained Bluetooth microphone profile. Using the built-in microphone avoids the quality change during capture itself. No AuK, LLM or external paste was used in the live test.

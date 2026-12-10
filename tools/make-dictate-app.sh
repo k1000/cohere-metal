@@ -4,14 +4,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-swift build -c release --product cohere-dictate
+# Keep build products on APFS; exFAT's ._* metadata can break SwiftPM resource signing.
+build="$HOME/Library/Caches/cohere-metal-build"
+swift build --scratch-path "$build" -c release --product cohere-dictate
+bin="$(swift build --scratch-path "$build" -c release --show-bin-path)"
 
 app="$HOME/Applications/CohereDictate.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp .build/release/cohere-dictate "$app/Contents/MacOS/"
+cp "$bin/cohere-dictate" "$app/Contents/MacOS/"
 # The Metal kernels; skip the ._* files exFAT leaves next to every file, or codesign rejects the bundle.
-rsync -a --exclude '._*' .build/release/cohere-metal_CohereMetal.bundle "$app/Contents/Resources/"
+rsync -a --exclude '._*' "$bin/cohere-metal_CohereMetal.bundle" "$app/Contents/Resources/"
 
 cat > "$app/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

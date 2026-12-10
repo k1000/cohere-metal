@@ -18,6 +18,7 @@ let package = Package(
         ),
         .executableTarget(name: "cohere-metal", dependencies: ["CohereMetal"]),
         .executableTarget(name: "cohere-dictate", dependencies: ["CohereMetal"]),
+        .testTarget(name: "CohereDictateTests", dependencies: ["cohere-dictate"]),
     ],
     swiftLanguageModes: [.v5]
 )

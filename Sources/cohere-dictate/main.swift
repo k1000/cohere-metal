@@ -3,7 +3,8 @@
 // The second hotkey (⌃⌥⇧Space) first has an LLM (local Splash, or Qwen's cloud fallback) fix misheard words, using
 // the text around the cursor or, in a herdr pane running pi, the project's context.
 // Usage: cohere-dictate [--language <code>|auto] [--verbatim] [-hotkey cmd+shift+d]
-// Settings (then restart the app): defaults write local.cohere-dictate <name> <value>, with names hotkey, llmHotkey,
+// Edit shortcuts immediately from the menu, or set defaults and restart: defaults write local.cohere-dictate <name> <value>.
+// Setting names: hotkey, llmHotkey,
 // llmURL (an OpenAI-style chat completions URL, default Splash's on localhost:8000) and llmModel, and the fallback
 // when Splash isn't ready: fallbackURL (default Qwen's Token Plan; "" turns it off) and fallbackModel.
 import AppKit
@@ -22,45 +23,21 @@ let mode: Engine.Mode = args.contains("--verbatim") ? .verbatim : .clean
 
 func log(_ message: String) { FileHandle.standardError.write((message + "\n").data(using: .utf8)!) }
 
-/// Parses a hotkey like "ctrl+opt+space" or "cmd+shift+d" into a Carbon key code, modifiers and a label like ⌘⇧D.
-func parseHotkey(_ spec: String) -> (key: Int, modifiers: Int, label: String)? {
-    let letters: [Int] = [kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G, kVK_ANSI_H,
-                          kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P,
-                          kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U, kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X,
-                          kVK_ANSI_Y, kVK_ANSI_Z]
-    let digits: [Int] = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7,
-                         kVK_ANSI_8, kVK_ANSI_9]
-    let fkeys: [Int] = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12]
-    var keys: [String: Int] = ["space": kVK_Space, "return": kVK_Return, "tab": kVK_Tab, "esc": kVK_Escape]
-    for (i, c) in "abcdefghijklmnopqrstuvwxyz".enumerated() { keys[String(c)] = letters[i] }
-    for i in 0..<10 { keys[String(i)] = digits[i] }
-    for i in 0..<12 { keys["f\(i + 1)"] = fkeys[i] }
-    let modifierKeys: [String: (Int, String)] = ["ctrl": (controlKey, "⌃"), "control": (controlKey, "⌃"),
-                                                  "opt": (optionKey, "⌥"), "option": (optionKey, "⌥"), "alt": (optionKey, "⌥"),
-                                                  "shift": (shiftKey, "⇧"), "cmd": (cmdKey, "⌘"), "command": (cmdKey, "⌘")]
-    var parts = spec.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
-    guard let last = parts.popLast(), let key = keys[last] else { return nil }
-    var modifiers = 0
-    for part in parts {
-        guard let (flag, _) = modifierKeys[part] else { return nil }
-        modifiers |= flag
-    }
-    let symbols = [(controlKey, "⌃"), (optionKey, "⌥"), (shiftKey, "⇧"), (cmdKey, "⌘")]  // Apple's order
-    let label = symbols.filter { modifiers & $0.0 != 0 }.map(\.1).joined() + (last.count == 1 ? last.uppercased() : last.capitalized)
-    return (key, modifiers, label)
-}
+var hotkeySettingsErrors: [String] = []
 
 // UserDefaults reads both `defaults write local.cohere-dictate hotkey ...` and a `-hotkey ...` command-line argument.
-func hotkeySetting(_ name: String, default fallback: String) -> (key: Int, modifiers: Int, label: String) {
+func hotkeySetting(_ name: String, default fallback: String) -> Hotkey {
     let spec = UserDefaults.standard.string(forKey: name) ?? fallback
     guard let hotkey = parseHotkey(spec) else {
-        log("cohere-dictate: can't read \(name) \"\(spec)\"; use modifiers ctrl, opt, shift, cmd and a key a-z, 0-9, f1-f12, space, return, tab or esc, e.g. cmd+shift+d")
-        exit(2)
+        let error = "Cannot read \(name) ‘\(spec)’; using \(fallback). Open Configure Shortcuts to fix it."
+        hotkeySettingsErrors.append(error)
+        log("cohere-dictate: \(error)")
+        return parseHotkey(fallback)!
     }
     return hotkey
 }
-let hotkey = hotkeySetting("hotkey", default: "ctrl+opt+space")
-let llmHotkey = hotkeySetting("llmHotkey", default: "ctrl+opt+shift+space")  // dictate, then fix misheard words with the LLM
+let bindings = HotkeyBindings(keys: [hotkeySetting("hotkey", default: "ctrl+opt+space"),
+                                   hotkeySetting("llmHotkey", default: "ctrl+opt+shift+space")])
 // A plain global, not a top-level `guard let`: the hotkey callback reaches it and can't capture locals.
 let llmURL: URL = {
     let spec = UserDefaults.standard.string(forKey: "llmURL") ?? "http://localhost:8000/v1/chat/completions"
@@ -77,8 +54,13 @@ let vocabulary = UserDefaults.standard.string(forKey: "vocabulary") ?? ""
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
-let engine: Engine
-do { engine = try Engine() } catch { log("cohere-dictate: can't load the model: \(error)"); exit(2) }
+let engine: Engine?
+let modelLoadError: String?
+do { engine = try Engine(); modelLoadError = nil } catch {
+    engine = nil
+    modelLoadError = "Cannot load the model: \(error). Check that its disk is mounted, then restart the app."
+    log("cohere-dictate: \(modelLoadError!)")
+}
 let work = DispatchQueue(label: "engine")  // every Engine call runs here, one at a time
 
 // Menu-bar item: shows the state and offers Quit.
@@ -92,10 +74,6 @@ func showIcon(recording: Bool, correcting: Bool = false) {
                                    accessibilityDescription: correcting ? "Correcting" : recording ? "Dictating" : "Dictation")
     status.button?.contentTintColor = recording ? .systemRed : nil
 }
-status.menu = NSMenu()
-status.menu?.addItem(NSMenuItem(title: "Hold \(hotkey.label) to dictate", action: nil, keyEquivalent: ""))
-status.menu?.addItem(NSMenuItem(title: "Hold \(llmHotkey.label) to dictate and fix words from context", action: nil, keyEquivalent: ""))
-status.menu?.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
 // Quitting mid-dictation must not leave the sound muted.
 NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in unmuteOutput() }
@@ -107,17 +85,29 @@ if !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedVal
 }
 
 // Microphone → 16 kHz mono Float32 samples.
-let audio = AVAudioEngine()
+var microphone: AVAudioEngine?
 let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
 let samplesLock = NSLock()
 var samples: [Float] = []
 var warmTimer: DispatchSourceTimer?
+var recordingDestination = DictationDestination.focusedApp
+var diagnosticsBusy = false
+var pendingDictations = 0
 
-func startRecording() {
+/// Returns a user-facing error without installing a tap if recording is unavailable.
+func startRecording(destination: DictationDestination = .focusedApp) -> String? {
+    guard engine != nil else { return modelLoadError ?? "Model unavailable." }
+    guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+        return "Microphone permission is not granted. Allow CohereDictate in System Settings → Privacy & Security → Microphone."
+    }
     samplesLock.withLock { samples.removeAll() }
+    let audio = AVAudioEngine()
     let input = audio.inputNode
     let format = input.outputFormat(forBus: 0)
-    guard let converter = AVAudioConverter(from: format, to: target) else { log("cohere-dictate: no microphone"); return }
+    guard format.sampleRate > 0, format.channelCount > 0,
+          let converter = AVAudioConverter(from: format, to: target) else { return "No usable microphone input." }
+    converter.downmix = true
+    recordingDestination = destination
     var live = false
     input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
         if !live {
@@ -144,41 +134,67 @@ func startRecording() {
         let chunk = UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength))
         samplesLock.withLock { samples.append(contentsOf: chunk) }
     }
-    do { try audio.start() } catch { log("cohere-dictate: can't start the microphone: \(error)"); input.removeTap(onBus: 0); return }
+    do { try audio.start() } catch {
+        input.removeTap(onBus: 0)
+        return "Cannot start the microphone: \(error.localizedDescription)"
+    }
+    microphone = audio
     // Keep the GPU's clocks up while the person speaks, so the transcription on release is fast (README, "Latency after idle").
     let timer = DispatchSource.makeTimerSource(queue: work)
     timer.schedule(deadline: .now(), repeating: .milliseconds(200))
-    timer.setEventHandler { try? engine.keepWarm() }
+    timer.setEventHandler { try? engine?.keepWarm() }
     timer.resume()
     warmTimer = timer
+    return nil
+}
+
+/// Stop capture before releasing the engine; a retained input graph can keep Bluetooth in headset mode.
+func releaseMicrophone(_ recorder: inout AVAudioEngine?) {
+    recorder?.stop()
+    recorder = nil
 }
 
 func stopRecording(useLLM: Bool) {
     unmuteOutput()
     warmTimer?.cancel()
     warmTimer = nil
-    audio.inputNode.removeTap(onBus: 0)
-    audio.stop()
+    microphone?.inputNode.removeTap(onBus: 0)
+    releaseMicrophone(&microphone)
     showIcon(recording: false)
     let clip = samplesLock.withLock { samples }
-    guard clip.count > 16000 / 4 else { return log("ignored: held under a quarter second") }  // an accidental tap
+    let destination = recordingDestination
+    pendingDictations += 1
+    func finish(_ result: Result<String, Error>) {
+        DispatchQueue.main.async {
+            pendingDictations -= 1
+            destination.deliver(result, paste: paste)
+        }
+    }
+    guard clip.count > 16000 / 4 else {
+        log("ignored: held under a quarter second")
+        return finish(.failure(DictationError("Less than a quarter second of audio captured. Try speaking for a few seconds.")))
+    }
     contextQueue.async {
         // Queued after this dictation's own press (which builds the prompt) and before any later one, so it gets its own prompt.
-        let prompt = useLLM ? pendingPrompt : nil
+        let prompt = useLLM && !destination.isDiagnostic ? pendingPrompt : nil
         let press = pressCount
         work.async {
             let t0 = Date()
             let text: String
-            do { text = try engine.transcribe(clip, mode: mode, language: language).text } catch { return log("cohere-dictate: transcription failed: \(error)") }
+            do {
+                guard let engine else { throw DictationError(modelLoadError ?? "Model unavailable.") }
+                text = try engine.transcribe(clip, mode: mode, language: language).text
+            } catch {
+                log("cohere-dictate: transcription failed: \(error)")
+                return finish(.failure(error))
+            }
             guard !text.isEmpty else {
-                // Silence: nothing said, or the microphone isn't allowed (macOS then records silence).
-                return log(String(format: "%.1f s of audio, no speech heard (check the Microphone permission if you spoke)", Double(clip.count) / 16000))
+                let message = String(format: "%.1f s of audio, no speech heard (check the microphone if you spoke)", Double(clip.count) / 16000)
+                log(message)
+                return finish(.failure(DictationError(message)))
             }
             log(String(format: "%.1f s of audio in %.0f ms: %@", Double(clip.count) / 16000, Date().timeIntervalSince(t0) * 1000, text))
-            guard let prompt else {
-                DispatchQueue.main.async { paste(text) }
-                return
-            }
+            guard let prompt else { return finish(.success(text)) }
             DispatchQueue.main.async { if recordingWith == 0 { showIcon(recording: false, correcting: true) } }
             // Splash answered the warm-up: its model is loaded and fast. Otherwise it's cold, busy or down: ask the fallback first.
             let warm = warmLock.withLock { warmPress == press }
@@ -186,7 +202,8 @@ func stopRecording(useLLM: Bool) {
             correct(text, prompt: prompt, using: endpoints) { fixed in
                 DispatchQueue.main.async {
                     if recordingWith == 0 { showIcon(recording: false) }
-                    paste(fixed)
+                    pendingDictations -= 1
+                    destination.deliver(.success(fixed), paste: paste)
                 }
             }
         }
@@ -442,11 +459,16 @@ InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
     GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                       MemoryLayout<EventHotKeyID>.size, nil, &id)
     let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
-    if pressed && recordingWith == 0 {
+    if pressed && recordingWith == 0 && !diagnosticsBusy && !menuActions.isEditing {
+        guard engine != nil else { log("cohere-dictate: model unavailable; open Diagnostics from the menu"); return noErr }
         recordingWith = id.id
-        if id.id == 2 { enableAccessibilityTree() }
-        startRecording()
+        if let error = startRecording() {
+            recordingWith = 0
+            log("cohere-dictate: \(error)")
+            return noErr
+        }
         if id.id == 2 {
+            enableAccessibilityTree()
             // In parallel with recording: find where the text goes, build the prompt, and warm the LLM's cache with it.
             contextQueue.async {
                 let t0 = Date()
@@ -461,13 +483,10 @@ InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
     if !pressed && recordingWith == id.id { recordingWith = 0; stopRecording(useLLM: id.id == 2) }
     return noErr
 }, 2, &handlerSpecs, nil, nil)
-var hotKeys: [EventHotKeyRef?] = [nil, nil]
-for (i, key) in [hotkey, llmHotkey].enumerated() {
-    let registered = RegisterEventHotKey(UInt32(key.key), UInt32(key.modifiers),
-                                         EventHotKeyID(signature: OSType(0x4344_4354), id: UInt32(i + 1)),  // 'CDCT'
-                                         GetApplicationEventTarget(), 0, &hotKeys[i])
-    if registered != noErr { log("cohere-dictate: \(key.label) is taken by another app (error \(registered))"); exit(2) }
-}
-
-log("cohere-dictate: ready, hold \(hotkey.label) to dictate, \(llmHotkey.label) to dictate and fix words from context")
+bindings.install()
+let menuActions = MenuActions()
+status.menu = menuActions.menu
+menuActions.refreshMenu()
+for error in bindings.registrationErrors { log("cohere-dictate: \(error)") }
+log("cohere-dictate: menu ready; shortcuts \(bindings.keys.map(\.label).joined(separator: ", ")); open Diagnostics to check readiness")
 app.run()
